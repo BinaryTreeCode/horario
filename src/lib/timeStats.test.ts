@@ -62,6 +62,27 @@ describe('computeCategoryStats', () => {
     expect(stats).toHaveLength(1);
     expect(stats[0].key).toBe('c-rutina');
   });
+
+  it('reparte múltiples solapamientos en varios días con rango de recorte', () => {
+    const acts = [
+      // Día 0 y 1: recortada 06:00->09:00 a 07:00->09:00 (2h)
+      act({ categoryId: 'c-rutina', startTime: '06:00', endTime: '09:00', daysOfWeek: [0, 1] }),
+      // Día 0 y 1: 08:00->11:00 (solapa 08:00->09:00 con rutina en ambos días)
+      act({ categoryId: 'c-trabajar', startTime: '08:00', endTime: '11:00', daysOfWeek: [0, 1] }),
+      // Día 1 y 2: 22:00->23:30 recortada a 22:00->23:00 (1h)
+      act({ categoryId: 'c-trabajar', startTime: '22:00', endTime: '23:30', daysOfWeek: [1, 2] }),
+      // Completamente fuera del rango
+      act({ categoryId: 'c-rutina', startTime: '05:00', endTime: '06:30', daysOfWeek: [0, 1, 2] })
+    ];
+    const stats = computeCategoryStats(acts, cats, [0, 1, 2], { start: 7, end: 23 });
+    // Día 0: 07-08 rutina (1h), 08-09 repartido (0.5h c/u), 09-11 trabajar (2h) => R=1.5, T=2.5
+    // Día 1: igual + 22-23 trabajar (1h) => R=1.5, T=3.5
+    // Día 2: 22-23 trabajar (1h) => R=0, T=1
+    // Total: R=3h, T=7h => 10h
+    expect(totalHours(stats)).toBe(10);
+    expect(stats.find(s => s.key === 'c-rutina')!.value).toBe(3);
+    expect(stats.find(s => s.key === 'c-trabajar')!.value).toBe(7);
+  });
 });
 
 describe('withFreeTime (libre = huecos DENTRO del rango horario)', () => {

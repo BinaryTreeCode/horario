@@ -15,21 +15,38 @@ export function getActivityColor(categoryId: string, categories: { id: string; c
  * → blanco (≥4.9:1). `shadow` es para los bloques "mini", cuyo
  * nombre desborda sobre otros bloques y necesita sombra inversa.
  */
+const TEXT_ON_CACHE_LIMIT = 64;
+const textOnCache = new Map<string, { text: string; shadow: string }>();
+
 export function textOn(hex: string): { text: string; shadow: string } {
+  const cached = textOnCache.get(hex);
+  if (cached) return cached;
+
+  let result: { text: string; shadow: string };
   const m = hex.match(/#?([0-9a-f]{6})/i);
-  if (!m) return { text: '#ffffff', shadow: 'rgba(0, 0, 0, 0.55)' };
-  const rgb = m[1].match(/../g)!.map(x => parseInt(x, 16) / 255);
-  const lin = rgb.map(c => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
-  const L = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
-  return L > 0.20
-    ? { text: '#14201a', shadow: 'rgba(255, 255, 255, 0.7)' }
-    : { text: '#ffffff', shadow: 'rgba(0, 0, 0, 0.55)' };
+  if (!m) {
+    result = { text: '#ffffff', shadow: 'rgba(0, 0, 0, 0.55)' };
+  } else {
+    const rgb = m[1].match(/../g)!.map(x => parseInt(x, 16) / 255);
+    const lin = rgb.map(c => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
+    const L = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    result = L > 0.20
+      ? { text: '#14201a', shadow: 'rgba(255, 255, 255, 0.7)' }
+      : { text: '#ffffff', shadow: 'rgba(0, 0, 0, 0.55)' };
+  }
+
+  if (textOnCache.size >= TEXT_ON_CACHE_LIMIT) {
+    const oldest = textOnCache.keys().next().value;
+    if (oldest !== undefined) textOnCache.delete(oldest);
+  }
+  textOnCache.set(hex, result);
+  return result;
 }
 
 /** "HH:MM" → horas decimales (p. ej. "08:30" → 8.5; "24:00" → 24). */
 export function parseTime(time: string): number {
-  const [h, m] = time.split(':').map(Number);
-  return h + m / 60;
+  const idx = time.indexOf(':');
+  return Number(time.slice(0, idx)) + Number(time.slice(idx + 1)) / 60;
 }
 
 /** Horas decimales → "HH:MM" (clamp 24:00, redondeo a minuto entero). */

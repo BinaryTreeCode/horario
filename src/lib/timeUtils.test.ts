@@ -9,6 +9,14 @@ describe('timeUtils - utilidades puras de tiempo y color', () => {
       expect(parseTime('14:45')).toBe(14.75);
       expect(parseTime('24:00')).toBe(24);
     });
+
+    it('soporta horas de 1 y 2 dígitos con resultados exactos', () => {
+      expect(parseTime('0:00')).toBe(0);
+      expect(parseTime('8:30')).toBe(8.5);
+      expect(parseTime('08:30')).toBe(8.5);
+      expect(parseTime('9:05')).toBeCloseTo(9 + 5 / 60, 10);
+      expect(parseTime('09:05')).toBeCloseTo(9 + 5 / 60, 10);
+    });
   });
 
   describe('formatTime', () => {
@@ -65,6 +73,18 @@ describe('timeUtils - utilidades puras de tiempo y color', () => {
       const invalido = textOn('invalid');
       expect(invalido.text).toBe('#ffffff');
       expect(invalido.shadow).toBe('rgba(0, 0, 0, 0.55)');
+      expect(textOn('')).toEqual({ text: '#ffffff', shadow: 'rgba(0, 0, 0, 0.55)' });
+    });
+
+    it('reutiliza resultado cacheado en llamadas repetidas', () => {
+      const first = textOn('#4a7c2f');
+      const second = textOn('#4a7c2f');
+      expect(second).toBe(first);
+    });
+
+    it('maneja mayúsculas y minúsculas de forma consistente', () => {
+      expect(textOn('#7fb3d5')).toEqual(textOn('#7FB3D5'));
+      expect(textOn('#2a3752')).toEqual(textOn('#2A3752'));
     });
   });
 

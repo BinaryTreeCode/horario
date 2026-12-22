@@ -36,23 +36,33 @@ export function computeCategoryStats(
   range?: { start: number; end: number }
 ): CategoryStat[] {
   const stats: Record<string, number> = {};
+  if (days.length === 0 || activities.length === 0) return [];
+
+  // 1) Pre-parsear y recortar cada actividad una sola vez y repartir en cubetas por día
+  const buckets = new Map<number, { start: number; end: number; categoryId: string }[]>();
+  for (const day of days) {
+    if (!buckets.has(day)) buckets.set(day, []);
+  }
+
+  for (const a of activities) {
+    let s = parseTime(a.startTime);
+    let e = parseTime(a.endTime);
+    if (e <= s) continue;
+    if (range) {
+      s = Math.max(s, range.start);
+      e = Math.min(e, range.end);
+      if (e <= s) continue; // queda fuera del rango horario por completo
+    }
+    const iv = { start: s, end: e, categoryId: a.categoryId };
+    for (const day of a.daysOfWeek) {
+      const bucket = buckets.get(day);
+      if (bucket) bucket.push(iv);
+    }
+  }
 
   for (const day of days) {
-    // 1) Intervalos concretos (start, end, categoryId) de ESTE día
-    const intervals: { start: number; end: number; categoryId: string }[] = [];
-    for (const a of activities) {
-      if (!a.daysOfWeek.includes(day)) continue;
-      let s = parseTime(a.startTime);
-      let e = parseTime(a.endTime);
-      if (e <= s) continue;
-      if (range) {
-        s = Math.max(s, range.start);
-        e = Math.min(e, range.end);
-        if (e <= s) continue; // queda fuera del rango horario por completo
-      }
-      intervals.push({ start: s, end: e, categoryId: a.categoryId });
-    }
-    if (intervals.length === 0) continue;
+    const intervals = buckets.get(day);
+    if (!intervals || intervals.length === 0) continue;
 
     // 2) Breakpoints → cobertura por tramo, repartida entre las categorías activas
     const points = [...new Set(intervals.flatMap(iv => [iv.start, iv.end]))].sort((x, y) => x - y);
