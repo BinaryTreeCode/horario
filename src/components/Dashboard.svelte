@@ -31,13 +31,19 @@
   let redoCount = $state(0);
   let undoLabel = $state('');
   let redoLabel = $state('');
-  undoStack.subscribe(s => {
-    stackCount = s.length;
-    undoLabel = s[s.length - 1]?.label ?? '';
-  });
-  redoStack.subscribe(s => {
-    redoCount = s.length;
-    redoLabel = s[s.length - 1]?.label ?? '';
+  $effect(() => {
+    const offUndo = undoStack.subscribe(s => {
+      stackCount = s.length;
+      undoLabel = s[s.length - 1]?.label ?? '';
+    });
+    const offRedo = redoStack.subscribe(s => {
+      redoCount = s.length;
+      redoLabel = s[s.length - 1]?.label ?? '';
+    });
+    return () => {
+      offUndo();
+      offRedo();
+    };
   });
 
   const undoTitulo = $derived(undoLabel ? $t('header.undoWith', { label: undoLabel }) : $t('header.undo'));
@@ -74,15 +80,10 @@
     return () => window.removeEventListener('keydown', onUndoKeydown);
   });
 
-  // Estado de sincronización para el badge del header
+  // Estado de sincronización y detalle del último sync (pendientes y fecha):
+  // el badge muestra punto de estado y el title explica cuándo sincronizó y
+  // cuántos cambios quedan por subir.
   let syncStatus = $state<SyncStatus>('local');
-  $effect(() => {
-    const off = onSyncChange((s) => { syncStatus = s; });
-    return off;
-  });
-  // Detalle del último sync (pendientes y fecha): el badge era invisible
-  // (hallazgo amarillo de la auditoría UX) — ahora muestra punto de estado y
-  // el title explica cuándo sincronizó y cuántos cambios quedan por subir.
   let syncDetail = $state<{ pending: number; lastSyncAt?: number; sesion: boolean; truncado: number }>({ pending: 0, sesion: false, truncado: 0 });
   $effect(() => {
     const off = onSyncChange((s, d) => {
@@ -236,16 +237,15 @@
   $effect(() => {
     preloadModals();
     loadDonutCharts(); // los donuts salen del chunk inicial (lazy como los modales)
-    loadDailyView(); // la vista Día es excluyente con la Semana: precarga idle
     // Vuelta de un rescate: el botón de reintentar recarga la página para limpiar
     // el fallo cacheado del módulo, pero el usuario seguía intentando abrir el
     // DÍA. Sin esto aterriza en la Semana y tiene que volver a hacer clic — el
-    // gesto se pierde justo en el rescate. La precarga de arriba ya deja el
-    // chunk en camino, así que solo hay que elegir la vista.
+    // gesto se pierde justo en el rescate.
     try {
       if (sessionStorage.getItem('dia-pendiente') === '1') {
         sessionStorage.removeItem('dia-pendiente');
         currentView = 'day';
+        void cargarVistaDia();
       }
     } catch { /* sin almacenamiento */ }
   });
@@ -480,14 +480,17 @@
     ('requestIdleCallback' in window ? requestIdleCallback : (cb: () => void) => setTimeout(cb, 2000))(() => {
       loadSettingsPanel();
       loadActivityModal();
+      loadDailyView();
     });
   }
   let editingActivityId = $state<string | null>(null);
   let modalTargetDay = $state<number | null>(null);
   let initialActivityData = $state<Activity | null>(null);
 
-  // Derive settings
-  const settingsObj = $derived($settingsStore?.length ? $settingsStore.reduce((acc: any, s: any) => ({ ...acc, [s.key]: s.value }), { startHour: 7, endHour: 23 }) : { startHour: 7, endHour: 23 });
+  // Derive settings (primitivos primero para evitar reduce con spread O(N²))
+  const startHour = $derived(Number($settingsStore?.find((s: any) => s.key === 'startHour')?.value ?? 7));
+  const endHour = $derived(Number($settingsStore?.find((s: any) => s.key === 'endHour')?.value ?? 23));
+  const settingsObj = $derived({ startHour, endHour });
 
   function openActivityModal(id: string | null = null, day: number | null = null, initialData: Activity | null = null) {
     loadActivityModal();
@@ -590,6 +593,8 @@
             aria-controls="view-panel"
             class:active={currentView === 'day'}
             onclick={irAVistaDia}
+            onpointerenter={() => void loadDailyView()}
+            onfocus={() => void loadDailyView()}
             aria-label={$t('header.viewDay')}
           >
             <Clock size={18} /> {$t('header.day')}

@@ -1,10 +1,10 @@
 import Dexie, { type Table } from 'dexie';
 import type { Zippable } from 'fflate';
 import type { Activity, Category, AppSettings, DayOverride, SyncState } from './types';
-import { validateImport, EXPORT_FORMAT_VERSION, compactToBackup, type ValidationResult } from './importValidation';
+import type { ValidationResult } from './importValidation';
 import { notifyDataChange } from './dataBus';
 
-export { EXPORT_FORMAT_VERSION, validateImport };
+export const EXPORT_FORMAT_VERSION = 4;
 export type { ValidationResult };
 
 export class ScheduleDB extends Dexie {
@@ -260,67 +260,83 @@ export async function requestPersistentStorage() {
 
 // Respaldo de seguridad en localStorage (solo si la BD no está vacía)
 let backupTimeout: any = null;
+let backupIdleId: number | null = null;
 let quotaWarned = false;
 export function backupToLocalStorage() {
   if (typeof window === 'undefined') return;
   if (backupTimeout) clearTimeout(backupTimeout);
+  if (backupIdleId !== null && 'cancelIdleCallback' in window) {
+    (window as any).cancelIdleCallback(backupIdleId);
+    backupIdleId = null;
+  }
 
-  backupTimeout = setTimeout(async () => {
-    try {
-      if (!isInitialized || !db.isOpen()) return;
-
-      const [activities, categories, settings, dayOverrides] = await Promise.all([
-        db.activities.toArray(),
-        db.categories.toArray(),
-        db.settings.toArray(),
-        db.dayOverrides.toArray(),
-      ]);
-
-      // No respaldar una base vacía sobre un backup existente (evita borrar el respaldo por una BD en blanco)
-      if (activities.length === 0 && categories.length === 0 && dayOverrides.length === 0) {
-        if (typeof window !== 'undefined' && localStorage.getItem('nature_planner_backup')) {
-          return; // conservar respaldo previo
-        }
-      }
-
-      const serializar = (conImagenes: boolean) => JSON.stringify({
-        app: 'nature-planner',
-        version: EXPORT_FORMAT_VERSION,
-        exportDate: new Date().toISOString(),
-        activities: conImagenes ? activities : activities.map(a => ({ ...a, image: typeof a.image === 'string' && a.image.startsWith('data:') ? undefined : a.image })),
-        categories,
-        settings,
-        dayOverrides: conImagenes ? dayOverrides : dayOverrides.map(o => ({ ...o, activities: o.activities.map(a => ({ ...a, image: typeof a.image === 'string' && a.image.startsWith('data:') ? undefined : a.image })) }))
-      });
+  backupTimeout = setTimeout(() => {
+    const ejecutarBackup = async () => {
       try {
-        localStorage.setItem('nature_planner_backup', serializar(true));
-        quotaWarned = false;
-      } catch (err2: any) {
-        const isQuota =
-          err2?.name === 'QuotaExceededError' ||
-          err2?.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-          err2?.code === 22 ||
-          err2?.code === 1014;
-        if (!isQuota) throw err2;
-        // Quota con imágenes dentro: el respaldo SIN data-URLs de imagen
-        // casi siempre entra (las imágenes viven bien en IndexedDB y, con
-        // sesión, en Vercel Blob). Solo si aún así explota se avisa al usuario.
-        try {
-          localStorage.setItem('nature_planner_backup', serializar(false));
-          quotaWarned = false;
-        } catch {
-          quotaWarned = true;
-          // Toast de error — persistente hasta que el usuario lo cierre (regla
-          // dura de AGENTS.md: nunca alert() nativo). Import diferido para evitar
-          // dependencia circular toast ↔ db.
-          import('./toast').then(async ({ toastErr }) => {
-            const { tNow } = await import('./i18n');
-            toastErr(tNow('toast.quotaPaused'));
-          });
+        if (!isInitialized || !db.isOpen()) return;
+
+        const [activities, categories, settings, dayOverrides] = await Promise.all([
+          db.activities.toArray(),
+          db.categories.toArray(),
+          db.settings.toArray(),
+          db.dayOverrides.toArray(),
+        ]);
+
+        // No respaldar una base vacía sobre un backup existente (evita borrar el respaldo por una BD en blanco)
+        if (activities.length === 0 && categories.length === 0 && dayOverrides.length === 0) {
+          if (typeof window !== 'undefined' && localStorage.getItem('nature_planner_backup')) {
+            return; // conservar respaldo previo
+          }
         }
+
+        const serializar = (conImagenes: boolean) => JSON.stringify({
+          app: 'nature-planner',
+          version: EXPORT_FORMAT_VERSION,
+          exportDate: new Date().toISOString(),
+          activities: conImagenes ? activities : activities.map(a => ({ ...a, image: typeof a.image === 'string' && a.image.startsWith('data:') ? undefined : a.image })),
+          categories,
+          settings,
+          dayOverrides: conImagenes ? dayOverrides : dayOverrides.map(o => ({ ...o, activities: o.activities.map(a => ({ ...a, image: typeof a.image === 'string' && a.image.startsWith('data:') ? undefined : a.image })) }))
+        });
+        try {
+          localStorage.setItem('nature_planner_backup', serializar(true));
+          quotaWarned = false;
+        } catch (err2: any) {
+          const isQuota =
+            err2?.name === 'QuotaExceededError' ||
+            err2?.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+            err2?.code === 22 ||
+            err2?.code === 1014;
+          if (!isQuota) throw err2;
+          // Quota con imágenes dentro: el respaldo SIN data-URLs de imagen
+          // casi siempre entra (las imágenes viven bien en IndexedDB y, con
+          // sesión, en Vercel Blob). Solo si aún así explota se avisa al usuario.
+          try {
+            localStorage.setItem('nature_planner_backup', serializar(false));
+            quotaWarned = false;
+          } catch {
+            quotaWarned = true;
+            // Toast de error — persistente hasta que el usuario lo cierre (regla
+            // dura de AGENTS.md: nunca alert() nativo). Import diferido para evitar
+            // dependencia circular toast ↔ db.
+            import('./toast').then(async ({ toastErr }) => {
+              const { tNow } = await import('./i18n');
+              toastErr(tNow('toast.quotaPaused'));
+            });
+          }
+        }
+      } catch (err: any) {
+        console.error('[Backup] Error:', err);
       }
-    } catch (err: any) {
-      console.error('[Backup] Error:', err);
+    };
+
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      backupIdleId = (window as any).requestIdleCallback(() => {
+        backupIdleId = null;
+        void ejecutarBackup();
+      }, { timeout: 3000 });
+    } else {
+      void ejecutarBackup();
     }
   }, 1000);
 }
@@ -374,9 +390,11 @@ export async function initDB() {
       await rescatarBdLegacy(openErr);
     }
 
-    const activitiesCount = await db.activities.count();
-    const categoriesCount = await db.categories.count();
-    const settingsCount = await db.settings.count();
+    const [activitiesCount, categoriesCount, settingsCount] = await Promise.all([
+      db.activities.count(),
+      db.categories.count(),
+      db.settings.count(),
+    ]);
 
     const isEmpty = activitiesCount === 0 && categoriesCount === 0 && settingsCount === 0;
 
@@ -384,6 +402,7 @@ export async function initDB() {
       const backupStr = typeof window !== 'undefined' ? localStorage.getItem('nature_planner_backup') : null;
 
       if (backupStr) {
+        const { validateImport } = await import('./importValidation');
         const validation = validateImport(backupStr);
         if (!validation.valid) {
           console.error('[Init] Respaldo en localStorage inválido, se ignorará:', validation.error);
@@ -414,9 +433,11 @@ export async function initDB() {
       }
     }
 
-    await requestPersistentStorage();
+    void requestPersistentStorage();
     isInitialized = true;
-    backupToLocalStorage();
+    if (isEmpty || (typeof window !== 'undefined' && !localStorage.getItem('nature_planner_backup'))) {
+      backupToLocalStorage();
+    }
   } catch (err) {
     console.error('Error durante initDB:', err);
   }
@@ -483,6 +504,7 @@ async function rescatarBdLegacy(openErr: any): Promise<void> {
 
   // 3) Normalizar lo rescatado con el pipeline del import (ids nuevos, stamps,
   // whitelist, integridad). Si no había nada, initializeDefaults() puebla todo.
+  const { validateImport } = await import('./importValidation');
   const validation = validateImport(JSON.stringify({
     app: 'nature-planner',
     version: EXPORT_FORMAT_VERSION,
@@ -516,7 +538,7 @@ export type ExportMode = 'compact' | 'full';
 
 export async function exportData(mode: ExportMode = 'compact'): Promise<string> {
   try {
-    return await db.transaction('r', db.activities, db.categories, db.settings, db.dayOverrides, async () => {
+    const datos = await db.transaction('r', db.activities, db.categories, db.settings, db.dayOverrides, async () => {
       // Excluye tombstones (deletedAt): el export es para migrar/respaldar datos vivos,
       // no para replicar borrados que el sync ya propagó.
       const [activities, categories, settings, dayOverrides] = await Promise.all([
@@ -525,21 +547,20 @@ export async function exportData(mode: ExportMode = 'compact'): Promise<string> 
         db.settings.filter(s => !s.deletedAt).toArray(),
         db.dayOverrides.filter(o => !o.deletedAt).toArray()
       ]);
-      if (mode === 'compact') {
-        // Formato compacto posicional (~85% más chico): sin ids ni updatedAt,
-        // el import los regenera. Minificado: ya no lleva espacios de más.
-        return JSON.stringify(compactToBackup({ activities, categories, settings, dayOverrides }));
-      }
-      return JSON.stringify({
-        app: 'nature-planner',
-        version: EXPORT_FORMAT_VERSION,
-        exportDate: new Date().toISOString(),
-        activities,
-        categories,
-        settings,
-        dayOverrides
-      }, null, 2);
+      return { activities, categories, settings, dayOverrides };
     });
+    if (mode === 'compact') {
+      // Formato compacto posicional (~85% más chico): sin ids ni updatedAt,
+      // el import los regenera. Minificado: ya no lleva espacios de más.
+      const { compactToBackup } = await import('./importValidation');
+      return JSON.stringify(compactToBackup(datos));
+    }
+    return JSON.stringify({
+      app: 'nature-planner',
+      version: EXPORT_FORMAT_VERSION,
+      exportDate: new Date().toISOString(),
+      ...datos
+    }, null, 2);
   } catch (err) {
     console.error('Error exporting data:', err);
     throw err;

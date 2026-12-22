@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { db, descargarRespaldo, exportarRespaldoBinario, estimarRespaldo, exportData, validateImport, importValidatedData, type StatsRespaldo, type ValidationResult } from '../lib/db';
+  import { db, descargarRespaldo, exportarRespaldoBinario, estimarRespaldo, exportData, importValidatedData, type StatsRespaldo, type ValidationResult } from '../lib/db';
   import { leerRespaldo } from '../lib/backupFile';
   import { isLoggedIn, syncNow, initialSyncAfterLogin, resetSyncAfterLogout, onSyncChange, isPushPaused, resumePushAndSync, subirAhora, bajarAhora, inspeccionarBajada, aplicarSnapshotCombinando, aplicarSnapshotReemplazando, detectarDuplicadosActividades, limpiarDuplicadosNube, SIN_SESION } from '../lib/sync';
   import { establecerClave, olvidarClave } from '../lib/crypto';
@@ -7,7 +7,6 @@
   import { Cloud, CloudUpload, CloudDownload, LogIn, LogOut, RefreshCw, UserPlus, TriangleAlert } from '@lucide/svelte';
   import type { Category } from '../lib/types';
   import { X, Save, Plus, Trash2, Download, Upload, GripVertical, Layers, Palette } from '@lucide/svelte';
-  import ColorMixerModal from './ColorMixerModal.svelte';
   import SettingsPreferencesSection from './settings/SettingsPreferencesSection.svelte';
   import SettingsHoursRangeSection from './settings/SettingsHoursRangeSection.svelte';
   import SettingsTransparencySection from './settings/SettingsTransparencySection.svelte';
@@ -21,7 +20,6 @@
   import { atraparTab } from '../lib/focus';
   import { clearUndo } from '../lib/undo';
   import { notifyDataChange } from '../lib/dataBus';
-  import Toasts from './Toasts.svelte';
   import { paletaSugerida, colorSugerido } from '../lib/paletaCategorias';
 
   interface Props {
@@ -458,7 +456,22 @@
     );
   }
 
-  // ── Mezclador de colores y paletas armónicas ──
+  // ── Mezclador de colores y paletas armónicas (carga lazy) ──
+  let ColorMixerModalComp = $state<typeof import('./ColorMixerModal.svelte').default | null>(null);
+  let colorMixerPromise: Promise<void> | null = null;
+  function loadColorMixer(): Promise<void> {
+    if (ColorMixerModalComp) return Promise.resolve();
+    if (!colorMixerPromise) {
+      colorMixerPromise = import('./ColorMixerModal.svelte')
+        .then(m => { ColorMixerModalComp = m.default; })
+        .catch(err => {
+          colorMixerPromise = null;
+          throw err;
+        });
+    }
+    return colorMixerPromise;
+  }
+
   let colorMixerOpen = $state(false);
   let colorMixerTargetCatId = $state<string | null>(null);
   let colorMixerInitialTab = $state<'armonizar' | 'individual'>('armonizar');
@@ -467,12 +480,14 @@
     colorMixerTargetCatId = null;
     colorMixerInitialTab = 'armonizar';
     colorMixerOpen = true;
+    void loadColorMixer();
   }
 
   function abrirMixerIndividual(catId: string) {
     colorMixerTargetCatId = catId;
     colorMixerInitialTab = 'individual';
     colorMixerOpen = true;
+    void loadColorMixer();
   }
 
   function handleApplyAllHarmonies(nuevasCats: Category[]) {
@@ -605,6 +620,7 @@
       const text = await leerRespaldo(file);
 
       // 1) Validar ANTES de tocar la base de datos
+      const { validateImport } = await import('../lib/importValidation');
       const validation = validateImport(text);
       if (!validation.valid) {
         toastErr(tNow('settings.importFailed', { error: validation.error }));
@@ -760,6 +776,8 @@
             type="button"
             class="btn-mixer-header"
             onclick={abrirMixerGlobal}
+            onpointerenter={() => void loadColorMixer()}
+            onfocus={() => void loadColorMixer()}
             aria-label={$t('settings.openColorMixer')}
           >
             <Palette size={16} />
@@ -782,6 +800,8 @@
                 type="button"
                 class="btn-cat-mixer"
                 onclick={() => abrirMixerIndividual(cat.id)}
+                onpointerenter={() => void loadColorMixer()}
+                onfocus={() => void loadColorMixer()}
                 aria-label={$t('settings.openColorMixer') + ' — ' + cat.label}
                 title={$t('settings.openColorMixer')}
               >
@@ -974,17 +994,17 @@
   oncancel={() => { duplicadosDetectados = []; listaDuplicadosResumen = ''; }}
 />
 
-<ColorMixerModal
-  isOpen={colorMixerOpen}
-  categories={localCategories}
-  targetCategoryId={colorMixerTargetCatId}
-  initialTab={colorMixerInitialTab}
-  onClose={() => (colorMixerOpen = false)}
-  onApplyAll={handleApplyAllHarmonies}
-  onApplyCategory={handleApplySingleColor}
-/>
-
-<Toasts />
+{#if colorMixerOpen && ColorMixerModalComp}
+  <ColorMixerModalComp
+    isOpen={colorMixerOpen}
+    categories={localCategories}
+    targetCategoryId={colorMixerTargetCatId}
+    initialTab={colorMixerInitialTab}
+    onClose={() => (colorMixerOpen = false)}
+    onApplyAll={handleApplyAllHarmonies}
+    onApplyCategory={handleApplySingleColor}
+  />
+{/if}
 
 <style>
   .modal-overlay {

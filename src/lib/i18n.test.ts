@@ -12,24 +12,22 @@ import type { SyncStatus } from './types';
  * devuelve el NOMBRE de la clave como texto (no lanza), así que una clave
  * faltante se ve en pantalla como "sync.synced" en vez de romperse.
  */
-const fuente = readFileSync(fileURLToPath(new URL('./i18n.ts', import.meta.url)), 'utf8');
-
-const corteEn = fuente.indexOf('const en: Catalogo');
-if (corteEn < 0) throw new Error('No se encontró "const en: Catalogo": el test no mordería');
+const fuenteEs = readFileSync(fileURLToPath(new URL('./i18n.ts', import.meta.url)), 'utf8');
+const fuenteEn = readFileSync(fileURLToPath(new URL('./i18n-en.ts', import.meta.url)), 'utf8');
 
 const RE_ENTRADA = /^\s*'([^']+)':\s*'((?:[^'\\]|\\.)*)'/gm;
 
-/** Extrae clave → valor de un tramo del archivo. */
-function entradas(desde: number, hasta: number): Map<string, string> {
+/** Extrae clave → valor de un catálogo. */
+function entradas(texto: string): Map<string, string> {
   const mapa = new Map<string, string>();
-  for (const [, clave, valor] of fuente.slice(desde, hasta).matchAll(RE_ENTRADA)) {
+  for (const [, clave, valor] of texto.matchAll(RE_ENTRADA)) {
     mapa.set(clave, valor);
   }
   return mapa;
 }
 
-const es = entradas(0, corteEn);
-const en = entradas(corteEn, fuente.length);
+const es = entradas(fuenteEs);
+const en = entradas(fuenteEn);
 
 /** Marcadores de interpolación de una plantilla. */
 function marcadores(plantilla: string): string[] {
@@ -116,7 +114,10 @@ const RESERVADAS = new Set<string>([
 
 describe('i18n: ninguna clave está muerta', () => {
   const raiz = new URL('../../', import.meta.url);
-  const ruta = fileURLToPath(new URL('./i18n.ts', import.meta.url));
+  const rutasCatalogo = new Set([
+    fileURLToPath(new URL('./i18n.ts', import.meta.url)),
+    fileURLToPath(new URL('./i18n-en.ts', import.meta.url)),
+  ]);
 
   /** Prefijos que el código arma por interpolación: `day.${i}`, etc. */
   function prefijosDinamicos(codigo: string): Set<string> {
@@ -135,7 +136,7 @@ describe('i18n: ninguna clave está muerta', () => {
         const hijo = new URL(entrada.name + (entrada.isDirectory() ? '/' : ''), dir);
         if (entrada.isDirectory()) { recorrer(hijo); continue; }
         if (!/\.(ts|svelte|astro)$/.test(entrada.name)) continue;
-        if (fileURLToPath(hijo) === ruta) continue;
+        if (rutasCatalogo.has(fileURLToPath(hijo))) continue;
         const texto = readFileSync(hijo, 'utf8');
         codigo.push(texto);
         for (const p of prefijosDinamicos(texto)) prefijos.add(p);
