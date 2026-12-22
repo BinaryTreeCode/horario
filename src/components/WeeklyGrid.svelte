@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import type { Activity, Category, DayOverride } from '../lib/types';
-  import { parseTime, getActivityColor, textOn, formatTime, format12h } from '../lib/timeUtils';
+  import { parseTime, textOn, formatTime, format12h } from '../lib/timeUtils';
   import { resolveDayCascade, resolveResizeDay, resolveNudgeDay, propagateWeekly, capacidadResizeWeekly, barridoRetiro, barridoGanar, resolverGanarDias } from '../lib/cascade';
   import type { WeeklyResolution } from '../lib/cascade';
   import { db } from '../lib/db';
@@ -189,6 +189,48 @@
 
   const hours = $derived(Array.from({ length: totalHours + 1 }, (_, i) => startHour + i));
 
+  // ── Índices O(1) para hot-paths de render y drag ──
+  const FALLBACK_CAT_STYLE = { color: '#999', fg: textOn('#999') };
+  const categoryStyleMap = $derived.by(() => {
+    const map = new Map<string, { color: string; fg: { text: string; shadow: string } }>();
+    for (const c of categories) {
+      map.set(c.id, { color: c.color, fg: textOn(c.color) });
+    }
+    return map;
+  });
+
+  const overrideDays = $derived.by(() => {
+    const set = new Set<number>();
+    for (const o of dayOverrides) {
+      if (o.activities?.length >= 0) set.add(o.day);
+    }
+    return set;
+  });
+
+  const activityById = $derived.by(() => {
+    const map = new Map<string, Activity>();
+    for (const a of activities) {
+      if (a.id !== undefined) map.set(a.id, a);
+    }
+    return map;
+  });
+
+  type TimedActivity = Activity & { _baseStart: number; _baseEnd: number };
+  const activitiesByDay = $derived.by(() => {
+    const buckets: TimedActivity[][] = [[], [], [], [], [], [], []];
+    for (const a of activities) {
+      const timed: TimedActivity = {
+        ...a,
+        _baseStart: parseTime(a.startTime),
+        _baseEnd: parseTime(a.endTime)
+      };
+      for (const d of a.daysOfWeek) {
+        if (d >= 0 && d < 7) buckets[d].push(timed);
+      }
+    }
+    return buckets;
+  });
+
   /** Codec de tiempos inyectable a la cascada (única instancia). */
   const CODEC = { parse: parseTime, format: formatTime };
 
@@ -214,14 +256,13 @@
   // cascada con transition CSS (grid-row no es animable). Los tracks son los
   // mismos clusters de solape de antes.
   function getDayActivitiesWithLayout(dayIndex: number, preview?: Map<string, { start: number; end: number }>, excludeId?: string | null) {
-    const dayActs = activities
-      .filter((a: Activity) => a.daysOfWeek.includes(dayIndex))
+    const dayActs = (activitiesByDay[dayIndex] ?? [])
       .map(a => {
         const p = preview?.get(a.id!);
         return {
           ...a,
-          _start: p ? p.start : parseTime(a.startTime),
-          _end: p ? p.end : parseTime(a.endTime)
+          _start: p ? p.start : a._baseStart,
+          _end: p ? p.end : a._baseEnd
         };
       })
       .sort((a, b) => a._start - b._start || (b._end - b._start) - (a._end - a._start));
@@ -325,8 +366,8 @@
   }
 
   function ghostItem(d: any): LayoutActivity {
-    const s = parseTime(d.startTime);
-    const e = parseTime(d.endTime);
+    const s = d._baseStart ?? parseTime(d.startTime);
+    const e = d._baseEnd ?? parseTime(d.endTime);
     const topPct = ((s - startHour) / totalHours) * 100;
     const heightPct = ((e - s) / totalHours) * 100;
     return {
@@ -347,7 +388,7 @@
    * preview tiene que caer EXACTO donde caería el bloque al soltar.
    */
   function bandaHres(): { top: string; height: string } | null {
-    const a = activities.find(x => x.id === draggedActivityId);
+    const a = draggedActivityId !== null ? activityById.get(draggedActivityId) : undefined;
     if (!a) return null;
     return pctHoras(parseTime(a.startTime), parseTime(a.endTime));
   }
@@ -362,24 +403,31 @@
   /**
    * Vecinos que el empuje en cadena movería si se suelta ahora: los que su
    * horario resuelto difiere del que tienen guardado. El bloque que se gana no
-   * cuenta (su destino es la banda).
+   * cuenta (su destino es la banda). Precomputado por día para O(1) en plantilla.
    */
-  function vecinosEmpujados(dia: number): { id: string; top: string; height: string }[] {
-    const r = hresPreview?.resueltos?.get(dia);
-    if (!r || !hresPreview?.valido) return [];
-    const salida: { id: string; top: string; height: string }[] = [];
-    for (const [id, slot] of r) {
-      if (id === draggedActivityId) continue;
-      const actual = activities.find(a => a.id === id);
-      if (!actual) continue;
-      const ini = parseTime(actual.startTime);
-      const fin = parseTime(actual.endTime);
-      if (Math.abs(ini - slot.start) < 1e-9 && Math.abs(fin - slot.end) < 1e-9) continue;
-      const g = pctHoras(slot.start, slot.end);
-      salida.push({ id, ...g });
+  const vecinosEmpujadosPorDia = $derived.by(() => {
+    const mapa = new Map<number, { list: { id: string; top: string; height: string }[]; ids: Set<string> }>();
+    if (hresPreview?.accion !== 'ganar' || hresPreview.valido === false || !hresPreview.valido || !hresPreview.resueltos) {
+      return mapa;
     }
-    return salida;
-  }
+    for (const [dia, r] of hresPreview.resueltos) {
+      const list: { id: string; top: string; height: string }[] = [];
+      const ids = new Set<string>();
+      for (const [id, slot] of r) {
+        if (id === draggedActivityId) continue;
+        const actual = activityById.get(id);
+        if (!actual) continue;
+        const ini = parseTime(actual.startTime);
+        const fin = parseTime(actual.endTime);
+        if (Math.abs(ini - slot.start) < 1e-9 && Math.abs(fin - slot.end) < 1e-9) continue;
+        const g = pctHoras(slot.start, slot.end);
+        list.push({ id, ...g });
+        ids.add(id);
+      }
+      if (list.length > 0) mapa.set(dia, { list, ids });
+    }
+    return mapa;
+  });
 
   // Drag and Drop handlers (mecánica en src/lib/dragEngine.ts)
   let draggedActivityId = $state<string | null>(null);
@@ -396,11 +444,12 @@
 
   /** Columna + grid bajo el puntero (null = fuera de la grilla). */
   function dropTargetAt(x: number, y: number): { day: number; grid: HTMLElement } | null {
-    const col = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest('.day-column');
+    const col = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest<HTMLElement>('.day-column');
     if (!col) return null;
-    const day = [...document.querySelectorAll('.day-column')].indexOf(col);
-    const grid = document.querySelectorAll('.slots-grid')[day] as HTMLElement | undefined;
-    return day >= 0 && grid ? { day, grid } : null;
+    const day = Number(col.dataset.day);
+    if (!Number.isInteger(day) || day < 0 || day > 6) return null;
+    const grid = col.querySelector<HTMLElement>('.slots-grid');
+    return grid ? { day, grid } : null;
   }
 
   
@@ -422,7 +471,7 @@
     },
     async onDrop(t, x, y) {
       const sourceDay = (t.meta as { day: number }).day;
-      const activity = activities.find(a => a.id === t.activityId);
+      const activity = activityById.get(t.activityId);
       if (!activity) { clearDragPreview(); return; }
       const target = dropTargetAt(x, y);
       const day = target?.day ?? sourceDay;
@@ -434,9 +483,8 @@
         const fingerHour = startHour + (y - rect.top) / (slotHeightPx * slotsPerHour);
         let newStart = Math.round((startHour + (y - rect.top) / (slotHeightPx * slotsPerHour) - dragOffsetHours) * 4) / 4;
         newStart = Math.max(startHour, Math.min(newStart, endHour - duration));
-        const targetSlots = activities
-          .filter(a => a.daysOfWeek.includes(day))
-          .map(a => ({ id: a.id!, start: parseTime(a.startTime), end: parseTime(a.endTime) }));
+        const targetSlots = (activitiesByDay[day] ?? [])
+          .map(a => ({ id: a.id!, start: a._baseStart, end: a._baseEnd }));
         const crossInto = !activity.daysOfWeek.includes(day);
         const res = resolveDayCascade(
           targetSlots,
@@ -510,7 +558,7 @@
    */
   function actualizarPreview(x: number, y: number) {
     if (draggedActivityId === null) return;
-    const activity = activities.find(a => a.id === draggedActivityId);
+    const activity = activityById.get(draggedActivityId);
     if (!activity) return;
     const target = dropTargetAt(x, y);
     if (!target) {
@@ -522,9 +570,8 @@
     const fingerHour = startHour + (y - rect.top) / (slotHeightPx * slotsPerHour);
     const start = Math.round((startHour + (y - rect.top) / (slotHeightPx * slotsPerHour) - dragOffsetHours) * 4) / 4;
     const snapped = Math.max(startHour, Math.min(start, endHour - duration));
-    const targetSlots = activities
-      .filter(a => a.daysOfWeek.includes(target.day))
-      .map(a => ({ id: a.id!, start: parseTime(a.startTime), end: parseTime(a.endTime) }));
+    const targetSlots = (activitiesByDay[target.day] ?? [])
+      .map(a => ({ id: a.id!, start: a._baseStart, end: a._baseEnd }));
     const crossInto = !activity.daysOfWeek.includes(target.day);
     const res = resolveDayCascade(
       targetSlots,
@@ -653,7 +700,7 @@
     if (!pre) return out;
     for (const [id, slot] of pre) {
       if (redimPreview === null && id === draggedActivityId) continue;
-      const a = activities.find(x => x.id === id);
+      const a = activityById.get(id);
       if (!a) continue;
       if (Math.abs(parseTime(a.startTime) - slot.start) > 1e-9 ||
           Math.abs(parseTime(a.endTime) - slot.end) > 1e-9) out.add(id);
@@ -711,8 +758,8 @@
   let grabW = 0;
   let grabH = 0;
   /** Actividad y color del fantasma flotante (clon visual del bloque). */
-  const ghostActivity = $derived(activities.find(a => a.id === draggedActivityId) ?? null);
-  const ghostColor = $derived(ghostActivity ? getActivityColor(ghostActivity.categoryId, categories) : '#2d3748');
+  const ghostActivity = $derived(draggedActivityId !== null ? (activityById.get(draggedActivityId) ?? null) : null);
+  const ghostColor = $derived(ghostActivity ? (categoryStyleMap.get(ghostActivity.categoryId)?.color ?? '#999') : '#2d3748');
 
   /**
    * Cascada completa para preview y commit: TODOS los días de la actividad
@@ -726,7 +773,7 @@
     anchorStart: number,
     resDestino?: { slots: { id: string; start: number; end: number }[] }
   ): WeeklyResolution {
-    const activity = activities.find(a => a.id === actId);
+    const activity = activityById.get(actId);
     if (!activity) return { byDay: new Map(), times: new Map(), valido: false, motivo: '⛔ Actividad no encontrada' };
     const origDays = activity.daysOfWeek;
     const finalDays = dragSourceDay !== null && origDays.includes(dragSourceDay)
@@ -755,9 +802,8 @@
     const times = new Map<string, { start: number; end: number }>();
     let invalido = false;
     for (const d of activity.daysOfWeek) {
-      const daySlots = activities
-        .filter(a => a.daysOfWeek.includes(d))
-        .map(a => ({ id: a.id!, start: parseTime(a.startTime), end: parseTime(a.endTime) }));
+      const daySlots = (activitiesByDay[d] ?? [])
+        .map(a => ({ id: a.id!, start: a._baseStart, end: a._baseEnd }));
       const res = resolveNudgeDay(daySlots, activity.id!, newStart, startHour, endHour);
       if (!res.valido) invalido = true;
       for (const s of res.slots) {
@@ -780,7 +826,7 @@
   ): Promise<string | null> {
     const acts: Activity[] = [];
     for (const [id, slot] of times) {
-      const before = activities.find(a => a.id === id);
+      const before = activityById.get(id);
       if (!before) continue;
       const t0 = formatTime(slot.start);
       const t1 = formatTime(slot.end);
@@ -829,6 +875,7 @@
     origStart: number;
     origEnd: number;
     startY: number;
+    capMin: number;
   }
 
   // ── Resize HORIZONTAL (estirar a días vecinos) ──
@@ -847,6 +894,8 @@
     /** scrollLeft del contenedor al empezar: el gesto puede cruzar el borde
      *  de la pantalla y el auto-scroll mueve la grilla bajo el puntero. */
     startScrollLeft: number;
+    colAncho: number;
+    scrollEl: HTMLElement | null;
   }
 
   const weekResizeHooks: DragHooks = {
@@ -865,7 +914,7 @@
         vresHint = dragHint ? { texto: dragHint, x: _x, y: clientY } : null;
         // La duración es global: el preview tiene que pintar los días que van a
         // cambiar, no solo el día del asa.
-        const act = activities.find(a => a.id === t.activityId);
+        const act = activityById.get(t.activityId);
         const nuevaDur = m.lado === 'abajo'
           ? calc.newEnd! - m.origStart
           : m.origEnd - calc.newStart!;
@@ -890,7 +939,7 @@
       // Commit global: el borde del PUNTERO manda. Con lado 'arriba' el fin
       // queda fijo (ancla = nuevo inicio) y la nueva duración viaja a todos
       // los días; el rechazo multi-día del candado protege el límite.
-      const act = activities.find(a => a.id === t.activityId);
+      const act = activityById.get(t.activityId);
       const nuevaDur = m.lado === 'abajo'
         ? calc.newEnd! - m.origStart
         : m.origEnd - calc.newStart!;
@@ -927,9 +976,10 @@
     if (e.pointerType === 'touch' && isMini) return;
     e.stopPropagation(); // no disparar long-press/click/drag del ítem
     e.preventDefault();
+    const capMin = capacidadResizeWeekly(activities, activity.id!, lado, CODEC, startHour, endHour);
     engine.beginImmediate(
       e,
-      { card: e.currentTarget as HTMLElement, activityId: activity.id!, meta: { day: dayIndex, lado, origStart: parseTime(activity.startTime), origEnd: parseTime(activity.endTime), startY: e.clientY } satisfies WeekResizeMeta },
+      { card: e.currentTarget as HTMLElement, activityId: activity.id!, meta: { day: dayIndex, lado, origStart: parseTime(activity.startTime), origEnd: parseTime(activity.endTime), startY: e.clientY, capMin } satisfies WeekResizeMeta },
       weekResizeHooks,
       { ghost: false }
     );
@@ -993,15 +1043,14 @@
   }
 
   function resolverHResize(m: WeekHResizeMeta, clientX: number): { accion: 'ganar' | 'retirar'; dias: number[]; diaOrigen: number } | null {
-    const act = activities.find(a => a.id === m.activityId);
+    const act = activityById.get(m.activityId);
     if (!act) return null;
-    const cols = [...document.querySelectorAll('.day-column')];
-    const colAncho = cols[m.day]?.getBoundingClientRect().width ?? 0;
+    const colAncho = m.colAncho;
     if (colAncho <= 0) return null;
     // clientX es de VIEWPORT: si el auto-scroll corrió la grilla, ese mismo
     // puntero está sobre otra columna. Sumar lo scrolleado desde el inicio
     // convierte el movimiento de pantalla en movimiento de CONTENIDO.
-    const scrollDelta = (document.querySelector<HTMLElement>('.weekly-grid-container')?.scrollLeft ?? 0) - m.startScrollLeft;
+    const scrollDelta = (m.scrollEl?.scrollLeft ?? 0) - m.startScrollLeft;
     const delta = (clientX - m.startX) + scrollDelta;
     const cruzo = Math.abs(delta) > colAncho * 0.5; // umbral: media columna
     if (!cruzo) return null;
@@ -1034,7 +1083,7 @@
       const m = t.meta as WeekHResizeMeta;
       const r = resolverHResize(m, clientX);
       if (!r) { hresPreview = null; return; }
-      const act = activities.find(a => a.id === t.activityId);
+      const act = activityById.get(t.activityId);
       // Al ganar días el commit puede EMPUJAR en cadena a los vecinos si a esa
       // hora están ocupados: el preview tiene que mostrar a dónde caerían, o el
       // bloque saltaría al soltar sin previo aviso. Y el empuje es GLOBAL: si el
@@ -1051,7 +1100,7 @@
     },
     async onDrop(t, clientX) {
       const m = t.meta as WeekHResizeMeta;
-      const act = activities.find(a => a.id === t.activityId);
+      const act = activityById.get(t.activityId);
       // El preview y el id mueren AL SOLTAR, en ese orden (convención del resto
       // de gestos). Faltaba el id en esta ruta: la actividad se quedaba con
       // .drag-ghost (opacity 0.45) en TODOS sus días hasta el siguiente
@@ -1106,6 +1155,9 @@
   function startHResize(e: PointerEvent, activity: Activity, dayIndex: number, lado: 'izq' | 'der') {
     e.stopPropagation();
     e.preventDefault();
+    const scrollEl = document.querySelector<HTMLElement>('.weekly-grid-container');
+    const colEl = (e.currentTarget as HTMLElement).closest<HTMLElement>('.day-column');
+    const colAncho = colEl?.getBoundingClientRect().width ?? 0;
     engine.beginImmediate(
       e,
       {
@@ -1117,7 +1169,9 @@
           startX: e.clientX,
           ganado: false,
           activityId: activity.id!,
-          startScrollLeft: document.querySelector<HTMLElement>('.weekly-grid-container')?.scrollLeft ?? 0
+          startScrollLeft: scrollEl?.scrollLeft ?? 0,
+          colAncho,
+          scrollEl
         } satisfies WeekHResizeMeta
       },
       hResizeHooks,
@@ -1185,17 +1239,14 @@
     actId: string,
     m: WeekResizeMeta
   ): { lado: 'arriba' | 'abajo'; newEnd?: number; newStart?: number; valido: boolean; limitadoPor?: string; slots: Map<string, { start: number; end: number }> } | null {
-    const col = document.querySelectorAll('.day-column .slots-grid')[m.day];
-    if (!col) return null;
     const deltaSlots = (clientY - m.startY) / slotHeightPx;
-    const daySlots = activities
-      .filter(a => a.daysOfWeek.includes(m.day))
-      .map(a => ({ id: a.id!, start: parseTime(a.startTime), end: parseTime(a.endTime) }));
-    // Capacidad GLOBAL (mínimo entre los días de la actividad): la duración
-    // es global — al estirar, la nueva duración viaja a todos los días y el
+    const daySlots = (activitiesByDay[m.day] ?? [])
+      .map(a => ({ id: a.id!, start: a._baseStart, end: a._baseEnd }));
+    // Capacidad GLOBAL precalculada en startResize (mínimo entre los días de la
+    // actividad): al estirar, la nueva duración viaja a todos los días y el
     // commit acota el deseo para que NINGÚN día desborde (sin ⛔ al estirar).
     // El encoger no se acota: siempre está permitido.
-    const capMin = capacidadResizeWeekly(activities, actId, m.lado, CODEC, startHour, endHour);
+    const capMin = m.capMin;
     // Feedback cuando la capacidad GLOBAL acotó el deseo (la duración es
     // global: el día MÁS APRETADO de la actividad manda). Sin esto el gesto
     // se ve muerto: el hueco existe en la columna del gesto pero el bloque
@@ -1281,7 +1332,7 @@
     contextMenu.activityId !== null &&
     // srcImagen: un image cifrado (dispositivo sin clave) no es pintable, y
     // "Ver imagen" abría el lightbox con un src que el navegador no carga.
-    !!srcImagen(activities.find(a => a.id === contextMenu.activityId)?.image)
+    !!srcImagen(activityById.get(contextMenu.activityId)?.image)
   );
 
   function handleContextMenu(e: MouseEvent, activityId: string) {
@@ -1299,7 +1350,7 @@
     closeContextMenu();
     if (!sourceId) return;
 
-    const source = activities.find(a => a.id === sourceId);
+    const source = activityById.get(sourceId);
     if (!source) return;
 
     // Duplicar en los mismos días de la semana que la original
@@ -1420,12 +1471,14 @@
     {/if}
     {#each days as day, i}
       {@const dayData = getDayActivitiesWithLayout(i, previewDelDia(i), draggedActivityId !== null && (dragSourceDay === i || dropPreview?.day === i || redimDiaOrigen === i) ? draggedActivityId : null)}
-      <div class="day-column" class:col-dragging={draggedActivityId !== null}
+      {@const pendientes = pendientesDelDia(i)}
+      {@const empujadosDia = vecinosEmpujadosPorDia.get(i)}
+      <div class="day-column" data-day={i} class:col-dragging={draggedActivityId !== null}
         class:col-hres-ganar={hresPreview?.accion === 'ganar' && hresPreview.dias.includes(i)}>
         <!-- Nombre completo SIEMPRE accesible: en columna angosta el header muestra
              la abreviatura (Mié/Sáb) y el title lleva el nombre entero. Sin
              nombres cortados a medias jamás. -->
-        <button class="day-header" class:header-hoy={i === hoyIdx} class:header-temp={dayOverrides.some(o => o.day === i && o.activities?.length >= 0)} onclick={() => onSelectDay(i)} aria-label={i === hoyIdx ? `${day} ${$t('week.today')} — ${$t('week.viewDay', { day })}` : `${day} — ${$t('week.viewDay', { day })}`} title="{day}">
+        <button class="day-header" class:header-hoy={i === hoyIdx} class:header-temp={overrideDays.has(i)} onclick={() => onSelectDay(i)} aria-label={i === hoyIdx ? `${day} ${$t('week.today')} — ${$t('week.viewDay', { day })}` : `${day} — ${$t('week.viewDay', { day })}`} title="{day}">
           <span class="day-name">
             <span class="day-name-completo">{day}</span>
             <span class="day-name-corto" aria-hidden="true">{day.slice(0, 3)}</span>
@@ -1433,7 +1486,7 @@
           {#if i === hoyIdx}
             <span class="hoy-badge" aria-hidden="true">{$t('week.today')}</span>
           {/if}
-          {#if dayOverrides.some(o => o.day === i && o.activities?.length >= 0)}
+          {#if overrideDays.has(i)}
             <span class="day-temp-badge" aria-hidden="true" title={$t('week.tempBadge')}>⚡</span>
           {/if}
         </button>
@@ -1449,8 +1502,8 @@
                parecían participar del gesto cuando no lo hacen: el mismo
                error que ya se corrigió para el retiro (.hres-afectado). -->
           {#if hresPreview?.accion === 'ganar' && hresPreview.dias.includes(i)}
-            {#if bandaHres()}
-              {@const banda = bandaHres()}
+            {@const banda = bandaHres()}
+            {#if banda}
               <div
                 class="hres-ganar-banda"
                 class:no-cabe={hresPreview.valido === false}
@@ -1464,15 +1517,16 @@
                TODOS los días del bloque movido, no solo en los ganados: su
                horario es global, así que si vive en más columnas también se
                corre ahí y al soltar el salto se vería a medias. -->
-          {#if hresPreview?.accion === 'ganar' && hresPreview.valido !== false}
-            {#each vecinosEmpujados(i) as v (v.id)}
+          {#if empujadosDia}
+            {#each empujadosDia.list as v (v.id)}
               <div class="hres-empuje-fantasma" style="top: {v.top}; height: {v.height}" aria-hidden="true"></div>
             {/each}
           {/if}
           {#each dayData.items as activity (activity.id)}
             {@const numSlots = activity.numSlots}
-            {@const catColor = getActivityColor(activity.categoryId, categories)}
-            {@const catFg = textOn(catColor)}
+            {@const catStyle = categoryStyleMap.get(activity.categoryId) ?? FALLBACK_CAT_STYLE}
+            {@const asas = asasPosibles.get(activity.id!)}
+            {@const imgSrc = srcImagen(activity.image)}
             <!-- role="button" en un <div>, no un <button> real: el bloque
                  contiene la miniatura, que SÍ es un botón (abre la
                  imagen). Un <button> no puede contener otro <button> — HTML
@@ -1490,11 +1544,11 @@
               class:drop-invalid={draggedActivityId === activity.id && dragInvalid}
               class:hres-afectado={hresPreview?.accion === 'retirar' && hresPreview.dias.includes(i) && activity.id === draggedActivityId}
               class:hres-todo={activity.id === draggedActivityId && hresBorraTodo()}
-              class:hres-se-mueve={hresPreview?.accion === 'ganar' && hresPreview.dias.includes(i) && vecinosEmpujados(i).some(v => v.id === activity.id)}
-              class:redim-pendiente={pendientesDelDia(i).has(activity.id)}
+              class:hres-se-mueve={hresPreview?.accion === 'ganar' && hresPreview.dias.includes(i) && (empujadosDia?.ids.has(activity.id!) ?? false)}
+              class:redim-pendiente={pendientes.has(activity.id!)}
               onpointerdown={(e) => handleItemPointerDown(e, activity, i)}
               oncontextmenu={(e) => handleContextMenu(e, activity.id!)}
-              style="top: {activity.top}; height: {activity.height}; left: {activity.left}; width: {activity.width}; --bg-color: {catColor}; --fg-color: {catFg.text}; --fg-shadow: {catFg.shadow}"
+              style="top: {activity.top}; height: {activity.height}; left: {activity.left}; width: {activity.width}; --bg-color: {catStyle.color}; --fg-color: {catStyle.fg.text}; --fg-shadow: {catStyle.fg.shadow}"
               onclick={() => onEditActivity(activity.id!)}
               onkeydown={(e) => {
                 // M6 (WCAG 2.5.7): ↑/↓ = ±15 min con cascada global. Enter y
@@ -1519,28 +1573,28 @@
                   </span>
                 {/if}
               </div>
-                {#if asasPosibles.get(activity.id!)?.arriba}
+                {#if asas?.arriba}
                   <div
                     class="resize-handle top"
                     aria-hidden="true"
                     onpointerdown={(e) => startResize(e, activity, i, 'arriba')}
                   ></div>
                 {/if}
-                {#if asasPosibles.get(activity.id!)?.abajo}
+                {#if asas?.abajo}
                   <div
                     class="resize-handle"
                     aria-hidden="true"
                     onpointerdown={(e) => startResize(e, activity, i, 'abajo')}
                   ></div>
                 {/if}
-                {#if (i > 0 || asasPosibles.get(activity.id!)?.retirar) && asasPosibles.get(activity.id!)?.izq && asaLateralUtil(activity, i, 'izq')}
+                {#if (i > 0 || asas?.retirar) && asas?.izq && asaLateralUtil(activity, i, 'izq')}
                   <div
                     class="resize-handle hres-izq"
                     aria-hidden="true"
                     onpointerdown={(e) => startHResize(e, activity, i, 'izq')}
                   ></div>
                 {/if}
-                {#if (i < 6 || asasPosibles.get(activity.id!)?.retirar) && asasPosibles.get(activity.id!)?.der && asaLateralUtil(activity, i, 'der')}
+                {#if (i < 6 || asas?.retirar) && asas?.der && asaLateralUtil(activity, i, 'der')}
                   <div
                     class="resize-handle hres-der"
                     aria-hidden="true"
@@ -1556,7 +1610,7 @@
                  entra dentro, así que la miniatura era inalcanzable con Tab.
                  Se posiciona con la MISMA geometría que el bloque (mismos
                  strings de left/width), pegada a su borde derecho. -->
-            {#if srcImagen(activity.image) && numSlots > 1}
+            {#if imgSrc && numSlots > 1}
               <button
                 type="button"
                 class="grid-image-thumb"
@@ -1572,7 +1626,7 @@
                 onfocus={(e) => mostrarImgPopover(e, activity)}
                 onblur={() => ocultarImgPopover(true)}
               >
-                <img src={srcImagen(activity.image)} alt="" loading="lazy" />
+                <img src={imgSrc} alt="" loading="lazy" />
               </button>
             {/if}
           {/each}
@@ -1644,7 +1698,7 @@
       x={contextMenu.x}
       y={contextMenu.y}
       hasImage={viewingImageActivity === null && activityHasImage}
-      onViewImage={() => { viewingImageActivity = activities.find(a => a.id === contextMenu.activityId) || null; }}
+      onViewImage={() => { viewingImageActivity = (contextMenu.activityId !== null ? activityById.get(contextMenu.activityId) : undefined) || null; }}
       onDuplicate={duplicateActivity}
       onDelete={askDeleteActivity}
     />

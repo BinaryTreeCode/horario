@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import type { Activity, Category, DayOverride } from '../lib/types';
-  import { parseTime, getActivityColor, formatTime, format12h } from '../lib/timeUtils';
+  import { parseTime, formatTime, format12h } from '../lib/timeUtils';
   import { resolveDayCascade, resolveResizeDay } from '../lib/cascade';
   import { createDragEngine, type DragHooks } from '../lib/dragEngine';
   import { Clock, Edit3, Copy, Trash2, ListChecks, RotateCcw, Save, Calendar, Zap, ImageIcon, Plus, ChevronLeft, ChevronRight } from '@lucide/svelte';
@@ -88,6 +88,8 @@
   const startHour = $derived(settings.startHour);
   const endHour = $derived(settings.endHour);
   const totalHours = $derived(endHour - startHour);
+  const hours = $derived(Array.from({ length: totalHours + 1 }, (_, i) => startHour + i));
+  const categoryColorMap = $derived(new Map(categories.map(c => [c.id, c.color])));
 
   // Mode: isTemporaryMode means edits are temporary for this day only and don't touch master schedule
   let isTemporaryMode = $state(true);
@@ -980,7 +982,7 @@
        el documento), así que no debe ser un tab stop extra en el recorrido. -->
   <div class="daily-container" role="region" aria-label={$t('dayView.title')}>
     <div class="time-track">
-      {#each Array.from({ length: totalHours + 1 }, (_, i) => startHour + i) as hour}
+      {#each hours as hour}
         <div class="hour-marker" style="top: {((hour - startHour) / totalHours) * 100}%">
           <span>{hour % 12 || 12}:00 {hour < 12 ? 'AM' : (hour === 24 ? 'AM' : 'PM')}</span>
         </div>
@@ -1006,6 +1008,7 @@
       {#each layoutActivities as activity (activity.id)}
         {@const totalSteps = Array.isArray(activity.steps) ? activity.steps.length : 0}
         {@const doneSteps = Array.isArray(activity.steps) ? activity.steps.filter(s => s.completed).length : 0}
+        {@const imgSrc = srcImagen(activity.image)}
         <!-- Sin role="button" NI tabindex: la tarjeta contiene botones reales
              (miniatura, editar) y axe lo marca como nested-interactive. La
              accesibilidad la llevan esos botones (editar con aria-label) y el
@@ -1021,19 +1024,19 @@
           onpointerdown={(e) => handlePointerDown(e, activity)}
           oncontextmenu={(e) => handleContextMenu(e, activity.id!)}
           onclick={() => onEditActivity(activity.id!, activity)}
-          style="top: {activity.top}; height: {activity.height}; left: {activity.left}; width: {activity.width}; border-left-color: {getActivityColor(activity.categoryId, categories)}"
+          style="top: {activity.top}; height: {activity.height}; left: {activity.left}; width: {activity.width}; border-left-color: {categoryColorMap.get(activity.categoryId) || '#999'}"
         >
           <div class="activity-content" class:compact={activity.durationMins <= 20} class:mobile-span={activity.durationMins >= 45}>
             <div class="activity-title-group">
               <span class="activity-name">{activity.name}</span>
-              {#if srcImagen(activity.image)}
+              {#if imgSrc}
                 <button
                   type="button"
                   class="activity-image-thumb"
                   aria-label={$t('dayView.viewImage', { name: activity.name })}
                   onclick={(e) => { e.stopPropagation(); viewingImageActivity = activity; }}
                 >
-                  <img src={srcImagen(activity.image)} alt="" />
+                  <img src={imgSrc} alt="" />
                 </button>
               {/if}
               {#if totalSteps > 0 && activity.durationMins > 20}

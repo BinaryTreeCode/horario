@@ -86,7 +86,7 @@
 
 
   // Time options (every 15 mins) within configured schedule limits
-  const allTimes = $derived(() => {
+  const allTimes = $derived.by(() => {
     const times = [];
     const start = settings.startHour;
     const end = settings.endHour;
@@ -104,7 +104,7 @@
 
   const startTimeOptions = $derived(
     (() => {
-      const opts = allTimes().filter(t => parseMinutes(t.value) < settings.endHour * 60);
+      const opts = allTimes.filter(t => parseMinutes(t.value) < settings.endHour * 60);
       if (startTime && !opts.some(o => o.value === startTime)) {
         opts.push({ value: startTime, label: format12h(startTime) });
         opts.sort((a, b) => parseMinutes(a.value) - parseMinutes(b.value));
@@ -113,9 +113,9 @@
     })()
   );
 
-  const endTimeOptions = $derived(() => {
+  const endTimeOptions = $derived.by(() => {
     const sMin = parseMinutes(startTime);
-    const opts = allTimes().filter(t => parseMinutes(t.value) > sMin);
+    const opts = allTimes.filter(t => parseMinutes(t.value) > sMin);
     if (endTime && !opts.some(o => o.value === endTime)) {
       opts.push({ value: endTime, label: format12h(endTime) });
       opts.sort((a, b) => parseMinutes(a.value) - parseMinutes(b.value));
@@ -819,7 +819,7 @@
           <div class="time-picker-group">
             <label for="act-end">{$t('modal.to')}</label>
             <select id="act-end" bind:value={endTime} class="time-select-modern">
-              {#each endTimeOptions() as opt}
+              {#each endTimeOptions as opt}
                 <option value={opt.value}>{opt.label}</option>
               {/each}
             </select>

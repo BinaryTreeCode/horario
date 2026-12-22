@@ -19,7 +19,7 @@
   let { activities, categories, settings }: Props = $props();
 
   // Hoy en índice de daysOfWeek (0=Lunes..6=Domingo): JS da 0=Domingo.
-  const todayIndex = $derived(new Date().getDay() === 0 ? 6 : new Date().getDay() - 1);
+  const todayIndex = new Date().getDay() === 0 ? 6 : new Date().getDay() - 1;
 
   // "Libre" = HUECOS dentro del rango horario configurado (p. ej. 7→23 = 16h
   // por día), NO el tiempo fuera del horario. El rango recorta los intervalos.
@@ -38,6 +38,8 @@
   // Espacio libre: horas sin planificar (franja gris del anillo + fila en leyenda).
   const dayWithFree = $derived(withFreeTime(dayStats, capDia));
   const weekWithFree = $derived(withFreeTime(weekStats, capSemana));
+  const daySegments = $derived(ringSegments(dayWithFree));
+  const weekSegments = $derived(ringSegments(weekWithFree));
 
   // % sobre la capacidad real del horario (p. ej. 16h día / 112h semana).
   function pct(value: number, capacity: number): string {
@@ -84,7 +86,7 @@
     <h2>{$t('week.hoursToday')}</h2>
     <div class="chart-wrapper">
       <svg viewBox="0 0 {SIZE} {SIZE}" role="img" aria-label={$t('week.hoursTodayAria', { total: formatHours(dayTotal) })}>
-        {#each ringSegments(dayWithFree) as seg (seg.key)}
+        {#each daySegments as seg (seg.key)}
           <path d={seg.d} fill={seg.color} />
         {/each}
       </svg>
@@ -110,7 +112,7 @@
     <h2>{$t('week.hoursWeek')}</h2>
     <div class="chart-wrapper">
       <svg viewBox="0 0 {SIZE} {SIZE}" role="img" aria-label={$t('week.hoursWeekAria', { total: formatHours(weekTotal) })}>
-        {#each ringSegments(weekWithFree) as seg (seg.key)}
+        {#each weekSegments as seg (seg.key)}
           <path d={seg.d} fill={seg.color} />
         {/each}
       </svg>
